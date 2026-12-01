@@ -1,0 +1,116 @@
+# Reusable: is MODULE.bazel.lock current? If not, regenerate it on this runner
+# and upload it as an artifact. Runs with a READ-ONLY token on purpose: a
+# Dependabot PR carries third-party code, and this job executes it (Bazel
+# evaluates the module extensions). The commit that fixes the branch is made by
+# bazel-lock-push.yml in a separate run that never executes the PR's code.
+#
+# Caller (in each Bazel repo), e.g. .github/workflows/bazel-lock.yml:
+#
+#   name: bazel lock check          # bazel-lock-push.yml's caller names this
+#   on:
+#     pull_request:
+#       paths: ["MODULE.bazel", "MODULE.bazel.lock", "**/Cargo.toml", "**/Cargo.lock"]
+#   permissions:
+#     contents: read
+#   jobs:
+#     lock:
+#       uses: pulseengine/.github/.github/workflows/bazel-lock-check.yml@<sha>
+#
+# The logic is synth's .github/actions/lock-check-bazel (synth #1795, #1797),
+# moved here so the fleet calls one copy.
+name: bazel lock check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory holding MODULE.bazel and MODULE.bazel.lock.
+        type: string
+        default: "."
+      setup-nix:
+        description: Install Nix before Bazel (repos whose module extensions need nixpkgs).
+        type: boolean
+        default: false
+      nix-path:
+        description: NIX_PATH for the Nix install.
+        type: string
+        default: "nixpkgs=channel:nixos-unstable"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: MODULE.bazel.lock is current
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        if: inputs.setup-nix
+        uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+        with:
+          nix_path: ${{ inputs.nix-path }}
+
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+
+      - name: Check, and regenerate if stale
+        id: lock
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          LOCK_DIR: ${{ inputs.working-directory }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -uo pipefail
+          dir=${LOCK_DIR#./}; dir=${dir%/}
+          case "$dir" in
+            ""|.) artifact=module-bazel-lock ;;
+            *) artifact="module-bazel-lock-${dir//\//-}" ;;
+          esac
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          err=$(mktemp)
+          if env -u CARGO_BAZEL_REPIN -u CARGO_BAZEL_REPIN_ONLY -u REPIN \
+               bazel mod deps --lockfile_mode=error > /dev/null 2> "$err"; then
+            echo "MODULE.bazel.lock is current."
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tail -n 20 "$err"
+          echo "stale=true" >> "$GITHUB_OUTPUT"
+          set -e
+          env -u CARGO_BAZEL_REPIN -u CARGO_BAZEL_REPIN_ONLY -u REPIN \
+            bazel mod deps --lockfile_mode=update > /dev/null
+          git diff --stat -- MODULE.bazel.lock
+          {
+            echo "MODULE.bazel.lock is stale on branch '$BRANCH'."
+            echo "On a Dependabot PR, bazel-lock-push.yml commits the regenerated lock (artifact '$artifact')."
+            echo "Otherwise: cd '$LOCK_DIR' && bazel mod deps --lockfile_mode=update, and commit MODULE.bazel.lock."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The artifact holds MODULE.bazel.lock and nothing else; the push job
+      # refuses any other shape.
+      - name: Upload the regenerated MODULE.bazel.lock
+        if: steps.lock.outputs.stale == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.lock.outputs.artifact }}
+          path: ${{ inputs.working-directory }}/MODULE.bazel.lock
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Fail on a stale lock
+        if: steps.lock.outputs.stale == 'true'
+        shell: bash
+        env:
+          LOCK_DIR: ${{ inputs.working-directory }}
+        run: |
+          echo "::error file=${LOCK_DIR}/MODULE.bazel.lock::MODULE.bazel.lock is stale; see the step summary."
+          exit 1

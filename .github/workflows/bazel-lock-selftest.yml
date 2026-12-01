@@ -1,0 +1,104 @@
+# Self-test for bazel-lock-push.yml's guard. It extracts the guard step's
+# `run:` block from the shipped workflow (no copy to drift) and runs it against
+# planted cases in a throwaway git repository: three that must be accepted and
+# nine that must be refused, including an artifact that also changes another
+# file and a PR not authored by dependabot[bot].
+name: bazel lock self-test
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bazel-lock-*.yml"]
+  pull_request:
+    branches: [main]
+    paths: [".github/workflows/bazel-lock-*.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: push guard refuses what it must
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Extract the guard from the shipped workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          n=$(yq '[.jobs.push.steps[] | select(.id == "guard")] | length' .github/workflows/bazel-lock-push.yml)
+          [ "$n" = "1" ] || { echo "::error::expected one guard step, found $n"; exit 1; }
+          yq '.jobs.push.steps[] | select(.id == "guard") | .run' .github/workflows/bazel-lock-push.yml > "$RUNNER_TEMP/guard.sh"
+          grep -q 'fail "PR author is' "$RUNNER_TEMP/guard.sh"
+          wc -l "$RUNNER_TEMP/guard.sh"
+
+      - name: Run the planted cases
+        shell: bash
+        run: |
+          set -uo pipefail
+          GUARD="$RUNNER_TEMP/guard.sh"
+          SHA=0123456789abcdef0123456789abcdef01234567
+          pass=0; fail=0; total=0
+          # case NAME WANT_RC WANT DIR ARTIFACT_SETUP [ENV overrides...]
+          run_case() {
+            local name=$1 want_rc=$2 want_out=$3 dir=$4 art=$5; shift 5
+            local root; root=$(mktemp -d)
+            local wt="$root/wt" ad="$root/art" out="$root/out"
+            mkdir -p "$wt" "$ad"
+            git -C "$wt" init -q
+            git -C "$wt" config user.email t@example.invalid
+            git -C "$wt" config user.name t
+            local d=${dir#./}; d=${d%/}; [ "$d" = "." ] && d=""
+            mkdir -p "$wt/${d:-.}"
+            printf 'old\n' > "$wt/${d:+$d/}MODULE.bazel.lock"
+            printf '[package]\n' > "$wt/Cargo.toml"
+            git -C "$wt" add -A && git -C "$wt" commit -qm init
+            case "$art" in
+              new) printf 'new\n' > "$ad/MODULE.bazel.lock" ;;
+              same) printf 'old\n' > "$ad/MODULE.bazel.lock" ;;
+              extra) printf 'new\n' > "$ad/MODULE.bazel.lock"; printf 'evil\n' > "$ad/Cargo.toml" ;;
+              symlink) ln -s /etc/hostname "$ad/MODULE.bazel.lock" ;;
+              wrongname) printf 'new\n' > "$ad/Cargo.lock" ;;
+            esac
+            : > "$out"
+            env AUTHOR="dependabot[bot]" HEAD_REPO=o/r REPO=o/r HEAD_REF=dependabot/cargo/x \
+                PR_HEAD_SHA=$SHA RUN_HEAD_SHA=$SHA EXPECTED_DIR="$dir" \
+                ARTIFACT_DIR="$ad" WORKTREE="$wt" GITHUB_OUTPUT="$out" "$@" \
+                bash "$GUARD" > "$root/log" 2>&1
+            local rc=$?
+            total=$((total + 1))
+            local ok=1
+            if [ "$want_rc" = 0 ]; then [ "$rc" = 0 ] || ok=0; else [ "$rc" != 0 ] || ok=0; fi
+            # accepted: WANT is a GITHUB_OUTPUT line; refused: the refusal reason.
+            if [ "$want_rc" = 0 ]; then
+              if [ -n "$want_out" ] && ! grep -qx "$want_out" "$out"; then ok=0; fi
+            else
+              grep -F "refused:" "$root/log" | grep -qF -- "$want_out" || ok=0
+            fi
+            if [ "$ok" = 1 ]; then
+              pass=$((pass + 1)); echo "ok   $name (rc=$rc)"
+            else
+              fail=$((fail + 1)); echo "FAIL $name (rc=$rc, want ${want_rc})"; sed 's/^/     /' "$root/log"; sed 's/^/     out: /' "$out"
+            fi
+            rm -rf "$root"
+          }
+          # accepted
+          run_case "root lock replaced"              0 "path=MODULE.bazel.lock"        "."     new
+          run_case "subdirectory lock replaced"      0 "path=sub/dir/MODULE.bazel.lock" "sub/dir" new
+          run_case "identical lock is a no-op"       0 "changed=false"                 "."     same
+          # refused (planted controls)
+          run_case "artifact also changes another file" 1 "the artifact holds 2 entries" "." extra
+          run_case "PR not authored by dependabot"      1 "PR author is" "." new AUTHOR=someone
+          run_case "PR head in a fork"                  1 "PR head lives in" "." new HEAD_REPO=fork/r
+          run_case "head branch not dependabot/"        1 "head branch" "." new HEAD_REF=feature/x
+          run_case "branch moved after the check"       1 "the branch moved" "." new PR_HEAD_SHA=fedcba9876543210fedcba9876543210fedcba98
+          run_case "working-directory escapes"          1 "is not a plain relative path" "../x" new
+          run_case "artifact lock is a symlink"         1 "not a regular file named" "." symlink
+          run_case "artifact holds another file only"   1 "not a regular file named" "." wrongname
+          run_case "lock missing in the PR head"        1 "is not a regular file in the PR head" "." new EXPECTED_DIR=nolock
+          echo "self-test: $pass of $total cases as expected, $fail wrong"
+          [ "$total" = 12 ] && [ "$fail" = 0 ]
