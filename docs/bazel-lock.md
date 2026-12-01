@@ -10,21 +10,36 @@ do it instead:
 | `bazel-lock-check.yml` | on the PR (`pull_request`) | read-only | `bazel mod deps --lockfile_mode=error`; if stale, regenerates the lock and uploads it as the artifact `module-bazel-lock` (`module-bazel-lock-<dir>` for a subdirectory), then fails |
 | `bazel-lock-push.yml` | after the check (`workflow_run`), in the base repository | the lock App's, minted per run | checks the PR and the artifact, then commits the lock to the Dependabot branch |
 
-The check executes the PR's code (Bazel evaluates module extensions), so it gets
-no write token. The push job never executes PR code. It refuses unless:
+The check executes the PR's code: `bazel mod deps` evaluates module extensions,
+which can come from the updated dependencies. So the check path gets **no
+secrets and no write token**. Its caller must never write `secrets: inherit` or
+pass the App secrets; the self-test fails if `bazel-lock-check.yml` or the check
+caller template below mentions either.
+
+The push job runs **nothing from the PR**: no checkout, no `bazel`, no script
+from the PR's tree. It downloads the artifact into an empty temporary directory,
+validates it, reads the branch's current lock through the contents API, and
+sends the artifact's bytes. It refuses unless:
 
 - the PR is authored by `dependabot[bot]`, lives in this repository and sits on a `dependabot/` branch;
 - the branch still points at the commit the check ran on;
-- the artifact holds exactly one regular file, `MODULE.bazel.lock`;
-- copied into a checkout of the PR head, it changes that one path and nothing else.
+- the artifact holds exactly one regular file, `MODULE.bazel.lock`, not a symlink, at most 50 MB;
+- the target path already holds a lock on the branch.
 
 It then mints a token for this one repository with `contents: write` and commits
-through the GraphQL `createCommitOnBranch` mutation, so the commit is signed by
-GitHub and is refused if the branch moved. A commit made with the App's token
-starts the PR's workflows again, which a `GITHUB_TOKEN` push would not.
+through the GraphQL `createCommitOnBranch` mutation, which writes that one path
+and nothing else. The commit is signed by GitHub and is refused if the branch
+moved. A commit made with the App's token starts the PR's workflows again,
+which a `GITHUB_TOKEN` push would not.
 
-`bazel-lock-selftest.yml` runs the push job's guard, extracted from the shipped
-file, against 12 planted cases (3 accepted, 9 refused, each with its reason).
+**The pushed lock is not an approval.** Its content is as untrusted as the
+dependency update itself: a lock can name any URL with a matching hash. The
+commit goes through the PR's full CI and merge-on-green like any other commit,
+and that is the gate.
+
+`bazel-lock-selftest.yml` checks the two rules above statically, and runs the
+push job's Guard and Compare steps, extracted from the shipped file, against 14
+planted cases (4 accepted, 10 refused, each refused case with its own reason).
 
 ## One-time setup (organisation owner)
 
@@ -59,6 +74,7 @@ Two caller workflows (pin `@<sha>` of this repository):
 
 ```yaml
 # .github/workflows/bazel-lock.yml
+# This job runs the PR's code: give it no App key and no write token.
 name: bazel lock check
 on:
   pull_request:
