@@ -66,7 +66,8 @@ jobs:
       - name: Run the planted cases
         shell: bash
         run: |
-          set -uo pipefail
+          # The runner starts bash with -e; refused cases exit non-zero on purpose.
+          set +e -uo pipefail
           SHA=0123456789abcdef0123456789abcdef01234567
           pass=0; fail=0; total=0
           check() {  # NAME WANT_RC WANT RC LOG OUT
