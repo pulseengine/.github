@@ -1,0 +1,234 @@
+# Reusable: commit the MODULE.bazel.lock that bazel-lock-check.yml regenerated
+# onto a Dependabot PR's branch.
+#
+# Called from a `workflow_run` workflow, so it runs in the BASE repository's
+# context with its secrets. It runs NOTHING from the PR: no checkout, no bazel,
+# no script from the PR's tree. It downloads the artifact into an empty
+# temporary directory, validates it, reads the branch's current lock through the
+# contents API, and sends the artifact's bytes. Everything that came from the PR
+# run (the artifact, the branch name, the head sha) is untrusted input:
+#   * the PR is looked up through the API and must be authored by
+#     dependabot[bot], live in this repository, sit on a dependabot/ branch, and
+#     still point at the commit the check ran on;
+#   * the artifact must hold exactly one regular file, MODULE.bazel.lock, no
+#     symlink, at most 50 MB;
+#   * the target path must already hold a lock on the branch.
+# Only then is a GitHub App token minted, scoped to this one repository with
+# contents:write, and the lock committed through the GraphQL
+# createCommitOnBranch mutation, which writes that one path and nothing else:
+# the commit is signed by GitHub, and the mutation fails if the branch moved
+# after the check (expectedHeadOid).
+#
+# The lock's CONTENT is as untrusted as the dependency update itself (it can
+# name any URL with a matching hash). The commit is not an approval: it goes
+# through the PR's full CI and merge-on-green like any other commit.
+#
+# Caller (in each Bazel repo), e.g. .github/workflows/bazel-lock-push.yml:
+#
+#   name: bazel lock push
+#   on:
+#     workflow_run:
+#       workflows: ["bazel lock check"]
+#       types: [completed]
+#   permissions:
+#     actions: read
+#     contents: read
+#     pull-requests: read
+#   jobs:
+#     push:
+#       if: >-
+#         github.event.workflow_run.event == 'pull_request' &&
+#         github.event.workflow_run.conclusion == 'failure' &&
+#         github.event.workflow_run.actor.login == 'dependabot[bot]'
+#       uses: pulseengine/.github/.github/workflows/bazel-lock-push.yml@<sha>
+#       with:
+#         working-directory: "."
+#       secrets:
+#         app-id: ${{ secrets.BAZEL_LOCK_APP_ID }}
+#         app-private-key: ${{ secrets.BAZEL_LOCK_APP_PRIVATE_KEY }}
+#
+# The check fails on a stale lock, so a stale lock means conclusion 'failure';
+# the guard below refuses anything else regardless of the caller's `if:`.
+name: bazel lock push (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory holding MODULE.bazel.lock, as passed to bazel-lock-check.yml.
+        type: string
+        default: "."
+    secrets:
+      app-id:
+        description: The lock App's ID.
+        required: true
+      app-private-key:
+        description: The lock App's private key (PEM).
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  push:
+    name: Commit the regenerated MODULE.bazel.lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: bazel-lock-push-${{ github.repository }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      - name: Find the PR
+        id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          set -euo pipefail
+          [ "$RUN_EVENT" = "pull_request" ] || { echo "::error::the check run was a '$RUN_EVENT' run, not pull_request"; exit 1; }
+          gh api -X GET "repos/$REPO/pulls" -f state=open -f "head=$OWNER:$HEAD_BRANCH" > "$RUNNER_TEMP/prs.json"
+          n=$(jq 'length' "$RUNNER_TEMP/prs.json")
+          [ "$n" = "1" ] || { echo "::error::expected one open PR for the branch, found $n"; exit 1; }
+          {
+            echo "author=$(jq -r '.[0].user.login' "$RUNNER_TEMP/prs.json")"
+            echo "head_repo=$(jq -r '.[0].head.repo.full_name' "$RUNNER_TEMP/prs.json")"
+            echo "head_ref=$(jq -r '.[0].head.ref' "$RUNNER_TEMP/prs.json")"
+            echo "head_sha=$(jq -r '.[0].head.sha' "$RUNNER_TEMP/prs.json")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Artifact name for the working directory
+        id: name
+        shell: bash
+        env:
+          LOCK_DIR: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          dir=${LOCK_DIR#./}; dir=${dir%/}
+          case "$dir" in
+            ""|.) echo "artifact=module-bazel-lock" >> "$GITHUB_OUTPUT" ;;
+            *) echo "artifact=module-bazel-lock-${dir//\//-}" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Download the artifact into an empty directory
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: ${{ runner.temp }}/lock-artifact
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # The guard. bazel-lock-selftest.yml extracts THIS step's run block (and
+      # the compare step's) and runs them against planted cases, so keep each
+      # self-contained: env in, GITHUB_OUTPUT out.
+      - name: Guard
+        id: guard
+        shell: bash
+        env:
+          AUTHOR: ${{ steps.pr.outputs.author }}
+          HEAD_REPO: ${{ steps.pr.outputs.head_repo }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          PR_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EXPECTED_DIR: ${{ inputs.working-directory }}
+          ARTIFACT_DIR: ${{ runner.temp }}/lock-artifact
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::refused: $*"; exit 1; }
+          [ "$AUTHOR" = "dependabot[bot]" ] || fail "PR author is '$AUTHOR', not dependabot[bot]"
+          [ "$HEAD_REPO" = "$REPO" ] || fail "PR head lives in '$HEAD_REPO', not '$REPO'"
+          case "$HEAD_REF" in dependabot/*) ;; *) fail "head branch '$HEAD_REF' is not a dependabot/ branch" ;; esac
+          [ -n "$RUN_HEAD_SHA" ] && [ "$PR_HEAD_SHA" = "$RUN_HEAD_SHA" ] \
+            || fail "the branch moved after the check ran ($RUN_HEAD_SHA -> $PR_HEAD_SHA)"
+          dir=${EXPECTED_DIR#./}; dir=${dir%/}
+          if [ -z "$dir" ] || [ "$dir" = "." ]; then
+            dir=""
+          else
+            case "$dir" in
+              /*|.|..|../*|*/..|*/../*|*/./*|./*|*/.) fail "working-directory '$EXPECTED_DIR' is not a plain relative path" ;;
+            esac
+            [[ "$dir" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "working-directory '$EXPECTED_DIR' has characters outside [A-Za-z0-9._/-]"
+          fi
+          entries=$(find "$ARTIFACT_DIR" -mindepth 1 | wc -l | tr -d ' ')
+          [ "$entries" = "1" ] || fail "the artifact holds $entries entries; only MODULE.bazel.lock is allowed"
+          src="$ARTIFACT_DIR/MODULE.bazel.lock"
+          { [ -f "$src" ] && [ ! -L "$src" ]; } || fail "the artifact's entry is not a regular file named MODULE.bazel.lock"
+          [ "$(wc -c < "$src")" -le 50000000 ] || fail "the artifact's lock is larger than 50 MB"
+          echo "path=${dir:+$dir/}MODULE.bazel.lock" >> "$GITHUB_OUTPUT"
+
+      - name: Read the branch's current lock (contents API, nothing checked out)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          LOCK_PATH: ${{ steps.guard.outputs.path }}
+        run: |
+          set -euo pipefail
+          if ! gh api -H "Accept: application/vnd.github.raw+json" \
+               "repos/$REPO/contents/$LOCK_PATH?ref=$HEAD_SHA" > "$RUNNER_TEMP/current.lock"; then
+            rm -f "$RUNNER_TEMP/current.lock"
+          fi
+
+      - name: Compare
+        id: compare
+        shell: bash
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/lock-artifact
+          CURRENT: ${{ runner.temp }}/current.lock
+          LOCK_PATH: ${{ steps.guard.outputs.path }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::refused: $*"; exit 1; }
+          [ -f "$CURRENT" ] || fail "$LOCK_PATH does not exist on the PR branch"
+          if cmp -s "$ARTIFACT_DIR/MODULE.bazel.lock" "$CURRENT"; then
+            echo "The artifact's lock equals the branch's; nothing to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint the App token (this repository, contents:write)
+        if: steps.compare.outputs.changed == 'true'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Commit the lock (signed, one path, refused if the branch moved)
+        if: steps.compare.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          LOCK_PATH: ${{ steps.guard.outputs.path }}
+          ARTIFACT_DIR: ${{ runner.temp }}/lock-artifact
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          base64 -w0 "$ARTIFACT_DIR/MODULE.bazel.lock" > "$RUNNER_TEMP/lock.b64"
+          jq -n \
+            --arg repo "$REPO" --arg branch "$HEAD_REF" --arg oid "$HEAD_SHA" \
+            --arg path "$LOCK_PATH" --rawfile contents "$RUNNER_TEMP/lock.b64" \
+            --arg body "Regenerated with --lockfile_mode=update by the check run $RUN_URL" \
+            '{query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $oid,
+                message: {headline: "Regenerate MODULE.bazel.lock", body: $body},
+                fileChanges: {additions: [{path: $path, contents: $contents}]}}}}' \
+            > "$RUNNER_TEMP/commit.json"
+          gh api graphql --input "$RUNNER_TEMP/commit.json" \
+            --jq '.data.createCommitOnBranch.commit | "committed \(.oid) \(.url)"'

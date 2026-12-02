@@ -1,0 +1,128 @@
+# Self-test for the bazel-lock workflows.
+#
+# 1. Static: the check path carries no secrets (bazel-lock-check.yml and the
+#    check caller in docs/bazel-lock.md mention neither `secrets` nor
+#    `inherit`), and the push job runs nothing from the PR (no checkout, no
+#    bazel command).
+# 2. Dynamic: bazel-lock-push.yml's Guard and Compare steps, extracted from the
+#    shipped file (no copy to drift), run against planted cases. Accepted cases
+#    must write the expected output; refused cases must fail with their own
+#    reason, so a refusal for the wrong reason does not count.
+name: bazel lock self-test
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bazel-lock-*.yml", "docs/bazel-lock.md"]
+  pull_request:
+    branches: [main]
+    paths: [".github/workflows/bazel-lock-*.yml", "docs/bazel-lock.md"]
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: lock workflows refuse what they must
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: No secrets on the check path; nothing from the PR runs in the push job
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=0
+          if grep -n -E 'secrets|inherit' .github/workflows/bazel-lock-check.yml; then
+            echo "::error::bazel-lock-check.yml mentions secrets or inherit"; bad=1
+          fi
+          caller=$(awk '/^# \.github\/workflows\/bazel-lock\.yml$/{f=1} f&&/^```$/{exit} f' docs/bazel-lock.md)
+          [ -n "$caller" ] || { echo "::error::check caller template not found in docs/bazel-lock.md"; exit 1; }
+          if printf '%s\n' "$caller" | grep -n -E 'secrets|inherit'; then
+            echo "::error::the check caller template passes secrets"; bad=1
+          fi
+          if grep -n -E 'actions/checkout|^[^#]*\bbazel (mod|build|run|test)' .github/workflows/bazel-lock-push.yml; then
+            echo "::error::bazel-lock-push.yml checks out or runs PR content"; bad=1
+          fi
+          [ "$bad" = 0 ]
+          echo "static: check path secret-free, push job checkout-free"
+
+      - name: Extract Guard and Compare from the shipped workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          f=.github/workflows/bazel-lock-push.yml
+          for id in guard compare; do
+            n=$(yq "[.jobs.push.steps[] | select(.id == \"$id\")] | length" "$f")
+            [ "$n" = "1" ] || { echo "::error::expected one '$id' step, found $n"; exit 1; }
+            yq ".jobs.push.steps[] | select(.id == \"$id\") | .run" "$f" > "$RUNNER_TEMP/$id.sh"
+          done
+          grep -q 'fail "PR author is' "$RUNNER_TEMP/guard.sh"
+          grep -q 'cmp -s' "$RUNNER_TEMP/compare.sh"
+
+      - name: Run the planted cases
+        shell: bash
+        run: |
+          # The runner starts bash with -e; refused cases exit non-zero on purpose.
+          set +e -uo pipefail
+          SHA=0123456789abcdef0123456789abcdef01234567
+          pass=0; fail=0; total=0
+          check() {  # NAME WANT_RC WANT RC LOG OUT
+            local name=$1 want_rc=$2 want=$3 rc=$4 log=$5 out=$6 ok=1
+            total=$((total + 1))
+            if [ "$want_rc" = 0 ]; then
+              [ "$rc" = 0 ] || ok=0
+              [ -z "$want" ] || grep -qx -- "$want" "$out" || ok=0
+            else
+              [ "$rc" != 0 ] || ok=0
+              grep -F "refused:" "$log" | grep -qF -- "$want" || ok=0
+            fi
+            if [ "$ok" = 1 ]; then pass=$((pass + 1)); echo "ok   $name (rc=$rc)"
+            else fail=$((fail + 1)); echo "FAIL $name (rc=$rc, want $want_rc: $want)"; sed 's/^/     /' "$log"; fi
+          }
+          # guard NAME WANT_RC WANT ARTIFACT [ENV overrides...]
+          guard() {
+            local name=$1 want_rc=$2 want=$3 art=$4; shift 4
+            local d; d=$(mktemp -d); mkdir "$d/art"
+            case "$art" in
+              new) printf 'new\n' > "$d/art/MODULE.bazel.lock" ;;
+              extra) printf 'new\n' > "$d/art/MODULE.bazel.lock"; printf 'evil\n' > "$d/art/Cargo.toml" ;;
+              symlink) ln -s /etc/hostname "$d/art/MODULE.bazel.lock" ;;
+              wrongname) printf 'new\n' > "$d/art/Cargo.lock" ;;
+            esac
+            : > "$d/out"
+            env AUTHOR="dependabot[bot]" HEAD_REPO=o/r REPO=o/r HEAD_REF=dependabot/cargo/x \
+                PR_HEAD_SHA=$SHA RUN_HEAD_SHA=$SHA EXPECTED_DIR=. ARTIFACT_DIR="$d/art" \
+                GITHUB_OUTPUT="$d/out" "$@" bash "$RUNNER_TEMP/guard.sh" > "$d/log" 2>&1
+            check "$name" "$want_rc" "$want" $? "$d/log" "$d/out"; rm -rf "$d"
+          }
+          # compare NAME WANT_RC WANT CURRENT(same|other|missing)
+          compare() {
+            local name=$1 want_rc=$2 want=$3 cur=$4
+            local d; d=$(mktemp -d); mkdir "$d/art"
+            printf 'new\n' > "$d/art/MODULE.bazel.lock"
+            case "$cur" in same) printf 'new\n' > "$d/current" ;; other) printf 'old\n' > "$d/current" ;; esac
+            : > "$d/out"
+            env ARTIFACT_DIR="$d/art" CURRENT="$d/current" LOCK_PATH=MODULE.bazel.lock \
+                GITHUB_OUTPUT="$d/out" bash "$RUNNER_TEMP/compare.sh" > "$d/log" 2>&1
+            check "$name" "$want_rc" "$want" $? "$d/log" "$d/out"; rm -rf "$d"
+          }
+          guard "root lock accepted"                  0 "path=MODULE.bazel.lock"         new
+          guard "subdirectory lock accepted"          0 "path=sub/dir/MODULE.bazel.lock" new EXPECTED_DIR=sub/dir/
+          guard "artifact also changes another file"  1 "the artifact holds 2 entries"   extra
+          guard "PR not authored by dependabot"       1 "PR author is"                   new AUTHOR=someone
+          guard "PR head in a fork"                   1 "PR head lives in"               new HEAD_REPO=fork/r
+          guard "head branch not dependabot/"         1 "head branch"                    new HEAD_REF=feature/x
+          guard "branch moved after the check"        1 "the branch moved"               new PR_HEAD_SHA=fedcba9876543210fedcba9876543210fedcba98
+          guard "working-directory escapes"           1 "is not a plain relative path"   new EXPECTED_DIR=../x
+          guard "working-directory with odd chars"    1 "has characters outside"         new "EXPECTED_DIR=a b"
+          guard "artifact lock is a symlink"          1 "not a regular file named"       symlink
+          guard "artifact holds another file only"    1 "not a regular file named"       wrongname
+          compare "changed lock is committed"         0 "changed=true"                   other
+          compare "identical lock is a no-op"         0 "changed=false"                  same
+          compare "lock missing on the branch"        1 "does not exist on the PR branch" missing
+          echo "self-test: $pass of $total cases as expected, $fail wrong"
+          [ "$total" = 14 ] && [ "$fail" = 0 ]
