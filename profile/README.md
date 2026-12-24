@@ -107,4 +107,6 @@ Different techniques, named separately — because they prove different things.
 
 <sub>Everything is work in progress. Claims are scoped to what is checked.</sub>
 
+<sub><a href="https://pulseengine.eu/ai-policy/">How we work with AI</a>: the same rules for people and agents, evidence instead of trust in the author.</sub>
+
 </div>
